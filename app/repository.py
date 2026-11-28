@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -62,20 +64,43 @@ class Database:
         self._ready = False
         # 内存库在最后一个连接关闭时会被销毁，需要保留一条常驻连接。
         self._keeper: sqlite3.Connection | None = None
+        # 共享缓存的内存库没有 WAL：读写事务在表锁上互斥，SQLITE_LOCKED 又不受
+        # busy_timeout 控制，因此内存模式的事务必须在进程内串行化，否则并发
+        # 请求会以 500 失败。每把锁只护住本实例的库，实例之间互不影响。
+        self._lock = threading.RLock()
+        # 本实例内存库的 URI，initialize 时生成，保证每套服务各用各的库。
+        self._mem_target: str | None = None
+
+    @property
+    def _in_memory(self) -> bool:
+        return self.path == ":memory:"
 
     def connect(self) -> sqlite3.Connection:
         if not self._ready:
             self.initialize()
         return self._connect()
 
-    def _connect(self) -> sqlite3.Connection:
-        # 内存库：用共享缓存 URI，使每次连接看到同一个库而不是各自新建。
-        uri = self.path.startswith("file:")
-        target = self.path
-        if target == ":memory:":
-            target = "file:kiln-inmemory?mode=memory&cache=shared"
-            uri = True
-        conn = sqlite3.connect(target, timeout=30, isolation_level=None, uri=uri)
+    def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
+        if self._in_memory:
+            # 共享缓存 URI：本实例的各条连接看到同一个库；库名按实例生成，
+            # 同进程里的其它实例（以及其它 Database 对象）不可见。
+            assert self._mem_target is not None  # initialize 先行
+            conn = sqlite3.connect(
+                self._mem_target,
+                timeout=30,
+                isolation_level=None,
+                uri=True,
+                check_same_thread=check_same_thread,
+            )
+        else:
+            uri = self.path.startswith("file:")
+            conn = sqlite3.connect(
+                self.path,
+                timeout=30,
+                isolation_level=None,
+                uri=uri,
+                check_same_thread=check_same_thread,
+            )
         conn.row_factory = sqlite3.Row
         # journal_mode 是库级持久设置，只在 initialize 里设一次；
         # 每个连接重复设置会在并发下无谓地争抢写锁。
@@ -86,66 +111,97 @@ class Database:
 
     def initialize(self) -> None:
         """幂等建表；目录创建也延后到此，import 应用不会产生文件。"""
-        if self._ready:
-            return
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        conn = self._connect()
-        try:
-            if self.path != ":memory:":
-                conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO kiln (id, capacity, revision) VALUES (1, ?, 0)",
-                    (DEFAULT_CAPACITY,),
+        with self._lock:
+            if self._ready:
+                return
+            if self._in_memory:
+                # 每次初始化都换一个新库名：即使旧库尚有连接未释放，
+                # 重开的实例也一定从空窑开始。
+                self._mem_target = (
+                    f"file:kiln-mem-{uuid.uuid4().hex}?mode=memory&cache=shared"
                 )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-        finally:
-            if self.path == ":memory:":
-                self._keeper = conn  # 常驻，防止内存库被销毁
             else:
-                conn.close()
-        self._ready = True
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            # 常驻连接只用于钉住内存库，不承载请求；关停可能发生在另一个
+            # 线程（如测试的 portal 线程），因此内存库放开线程绑定。
+            conn = self._connect(check_same_thread=not self._in_memory)
+            try:
+                if not self._in_memory:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(SCHEMA)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO kiln (id, capacity, revision) VALUES (1, ?, 0)",
+                        (DEFAULT_CAPACITY,),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                if self._in_memory:
+                    self._keeper = conn  # 常驻，防止内存库被销毁
+                else:
+                    conn.close()
+            self._ready = True
 
     def close_shared(self) -> None:
-        """释放内存库的常驻连接；文件库无需处理。"""
-        if self._keeper is not None:
-            self._keeper.close()
-            self._keeper = None
-            self._ready = False
+        """关停内存库：释放常驻连接，最后一个连接关闭后库即销毁。
+
+        只影响本实例；同进程的其它实例各有自己的库与锁，照常装窑、查窑。
+        之后再次使用会重新 initialize，从空窑开始。文件库无需处理。
+        """
+        with self._lock:
+            if self._keeper is not None:
+                self._keeper.close()
+                self._keeper = None
+            if self._in_memory:
+                self._mem_target = None
+                self._ready = False
+
+    @contextmanager
+    def _serialized(self) -> Iterator[None]:
+        """内存模式下串行化事务，避免共享缓存表锁导致并发请求 500。
+
+        文件库使用 WAL，读写互不阻塞、写由 BEGIN IMMEDIATE + busy_timeout
+        串行化，无需额外加锁。
+        """
+        if self._in_memory:
+            with self._lock:
+                yield
+        else:
+            yield
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
         """写事务：BEGIN IMMEDIATE 立即取得写锁，失败时整笔回滚。"""
-        conn = self.connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+        with self._serialized():
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     @contextmanager
     def snapshot(self) -> Iterator[sqlite3.Connection]:
         """读事务：固定同一装窑快照，避免读到并发写入的中间状态。"""
-        conn = self.connect()
-        try:
-            conn.execute("BEGIN")
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+        with self._serialized():
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN")
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
 
 def _row_to_piece(row: sqlite3.Row) -> PieceRecord:

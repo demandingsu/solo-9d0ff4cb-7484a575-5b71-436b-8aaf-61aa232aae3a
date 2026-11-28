@@ -6,10 +6,12 @@ services:
     ports:
       - "8000:8000"
     environment:
-      KILN_DB_PATH: /data/kiln.db
-    volumes:
-      - kiln-data:/data
+      # 演练模式：内存库。每套服务各用各的库，关掉重开即从空窑开始。
+      KILN_DB_PATH: ":memory:"
     restart: unless-stopped
 
-volumes:
-  kiln-data:
+  # 需要持久化时改用文件库：
+  #   KILN_DB_PATH: /data/kiln.db
+  #   volumes:
+  #     - kiln-data:/data
+  # 并恢复文件末尾的 volumes: kiln-data: 声明。

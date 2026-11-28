@@ -9,17 +9,24 @@ docker compose up --build
 # 浏览器打开 http://localhost:8000/docs
 ```
 
-数据持久化在命名卷 `kiln-data`（容器内 `/data/kiln.db`）。停止并清空数据：
+Compose 默认以**内存演练模式**运行（`KILN_DB_PATH=:memory:`）：数据只留在内存，
+`docker compose restart` / 重开容器即从空窑开始，适合装窑演练。
 
-```bash
-docker compose down -v
-```
+需要持久化时，把 `docker-compose.yml` 中的 `KILN_DB_PATH` 改为 `/data/kiln.db`
+并恢复卷挂载（文件内有注释示例）。
+
+内存模式语义：
+
+- 每套服务（每个 `create_app()` / 每个容器）使用**各自独立**的内存库：
+  同进程开两套演练互不可见，同号陶件可各自登记。
+- 一套正在装窑或关停，不影响另一套装窑、查窑。
+- 同一套内并发入窑在进程内串行化，结果与逐笔办理一致；并发查窑不会报 500。
 
 本地开发（无 Docker）：
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/uvicorn app.main:app --reload
+KILN_DB_PATH=:memory: .venv/bin/uvicorn app.main:app --reload
 .venv/bin/pytest
 ```
 
@@ -97,7 +104,7 @@ curl -s -X POST $B/kiln/load -H 'content-type: application/json' -d '{"piece_ids
 ## 测试
 
 ```bash
-.venv/bin/pytest            # 32 项：领域 / API / 并发
+.venv/bin/pytest            # 39 项：领域 / API / 并发 / 内存模式
 ```
 
 - `tests/test_domain.py`：试片共用、端点交集、容量与温度校验、补装最优性
@@ -106,6 +113,8 @@ curl -s -X POST $B/kiln/load -H 'content-type: application/json' -d '{"piece_ids
   容量调整、卸窑。
 - `tests/test_concurrency.py`：真实 uvicorn + 多线程并发确认（容量边界、同釉
   共享试片、温度冲突、重复确认、查询快照自洽）。
+- `tests/test_memory_mode.py`：内存模式下两套服务同进程隔离、关停重开从空窑
+  开始、一套关停另一套照常、并发入窑等价逐笔办理、并发查窑无 500 且快照自洽。
 
 ## 设计说明
 
@@ -113,6 +122,12 @@ curl -s -X POST $B/kiln/load -H 'content-type: application/json' -d '{"piece_ids
   容量/温度校验与写入处于同一事务，不存在「先查后写」竞态；失败整体回滚。
   因此容量与试片计数在并发下仍然准确。SQLite 写是串行的，容器固定
   `--workers 1`。
+- **内存模式**：`KILN_DB_PATH=:memory:` 时每个 `Database` 实例生成独一无二的
+  共享缓存库名（`file:kiln-mem-<uuid>?mode=memory&cache=shared`），同进程多套
+  服务互不可见；常驻连接钉住内存库，关停即销毁，重开从空窑开始。共享缓存
+  没有 WAL，读写事务在表锁上互斥且 `SQLITE_LOCKED` 不受 `busy_timeout` 控制，
+  因此内存模式的读写事务用进程内锁串行化（每把锁只护住本实例），并发请求
+  不会再以 500 失败，结果与逐笔办理一致。
 - **读一致性**：`GET /kiln` 在只读事务中取「容量、已装件、未装件、总件数」，
   保证返回的已装列表、占用格、补装建议互相自洽。
 - **补装算法**：按釉号分组做背包 DP（每件 1 票、同釉共享 1 格试片），并枚举
